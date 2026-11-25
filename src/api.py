@@ -1,8 +1,45 @@
+from pathlib import Path
+
+import mlflow
 import mlflow.sklearn
 import pandas as pd
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
+
+# ─────────────────────────────────────────────
+# 0. CONFIG
+# ─────────────────────────────────────────────
+MODEL_NAME  = "GradientBoosting_v1"
+MODEL_ALIAS = "champion"
+MODEL_LABEL = f"{MODEL_NAME}@{MODEL_ALIAS}"
+EXPERIMENT_NAME = "loan_default_prediction"
+
+# Risk policy: LOW below 15%, MEDIUM below 40%, HIGH (and declined) at 40%+
+LOW_RISK_MAX = 0.15
+APPROVE_MAX  = 0.40
+
+# Share of applicants in data/loan_data.csv who defaulted (SeriousDlqin2yrs = 1)
+PORTFOLIO_DEFAULT_RATE = 0.0668
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# API field name -> column name the model was trained on
+FIELD_TO_COLUMN = {
+    "RevolvingUtilizationOfUnsecuredLines": "RevolvingUtilizationOfUnsecuredLines",
+    "age":                                  "age",
+    "NumberOfTime30_59DaysPastDueNotWorse": "NumberOfTime30-59DaysPastDueNotWorse",
+    "DebtRatio":                            "DebtRatio",
+    "MonthlyIncome":                        "MonthlyIncome",
+    "NumberOfOpenCreditLinesAndLoans":      "NumberOfOpenCreditLinesAndLoans",
+    "NumberOfTimes90DaysLate":              "NumberOfTimes90DaysLate",
+    "NumberRealEstateLoansOrLines":         "NumberRealEstateLoansOrLines",
+    "NumberOfTime60_89DaysPastDueNotWorse": "NumberOfTime60-89DaysPastDueNotWorse",
+    "NumberOfDependents":                   "NumberOfDependents",
+}
+COLUMN_TO_FIELD = {col: field for field, col in FIELD_TO_COLUMN.items()}
 
 # ─────────────────────────────────────────────
 # 1. LOAD MODEL AT STARTUP
@@ -11,8 +48,46 @@ mlflow.set_tracking_uri("../mlruns")
 mlflow.set_registry_uri("../mlruns")
 
 print("Loading model from MLflow registry...")
-model = mlflow.sklearn.load_model("models:/GradientBoosting_v1@champion")
+model = mlflow.sklearn.load_model(f"models:/{MODEL_LABEL}")
 print("Model loaded successfully")
+
+FEATURE_COLUMNS = list(model.feature_names_in_)
+# The pipeline's median imputer stores the training-set median of every feature:
+# that is the "typical applicant" the explanations compare against.
+TYPICAL_VALUES = dict(zip(FEATURE_COLUMNS, model.named_steps["imputer"].statistics_))
+FEATURE_IMPORTANCE = dict(zip(FEATURE_COLUMNS, model.named_steps["model"].feature_importances_))
+
+
+def load_model_metadata() -> dict:
+    """Champion version and experiment metrics from MLflow, for the model page."""
+    meta = {"version": None, "run_id": None, "experiments": []}
+    try:
+        client = mlflow.MlflowClient()
+        champion = client.get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
+        meta["version"], meta["run_id"] = champion.version, champion.run_id
+
+        runs = mlflow.search_runs(
+            experiment_names=[EXPERIMENT_NAME], order_by=["start_time DESC"]
+        )
+        # train.py may have been run several times: keep the latest run of each model
+        latest = runs.drop_duplicates(subset="tags.mlflow.runName", keep="first")
+        metric = lambda run, key: None if pd.isna(run.get(key)) else float(run[key])
+        for _, run in latest.iterrows():
+            meta["experiments"].append({
+                "name":        run["tags.mlflow.runName"],
+                "test_auc":    metric(run, "metrics.test_auc"),
+                "pr_auc":      metric(run, "metrics.pr_auc"),
+                "cv_auc":      metric(run, "metrics.cv_auc_mean"),
+                "f1_weighted": metric(run, "metrics.f1_weighted"),
+                "is_champion": run["tags.mlflow.runName"] == MODEL_NAME,
+            })
+        meta["experiments"].sort(key=lambda e: e["pr_auc"] or 0, reverse=True)
+    except Exception as e:  # the model page degrades; scoring still works
+        print(f"Could not read MLflow metadata: {e}")
+    return meta
+
+
+MODEL_METADATA = load_model_metadata()
 
 # ─────────────────────────────────────────────
 # 2. FASTAPI APP
@@ -20,8 +95,9 @@ print("Model loaded successfully")
 app = FastAPI(
     title="Loan Default Prediction API",
     description="Predicts probability of loan default using a GradientBoosting model tracked via MLflow.",
-    version="1.0.0"
+    version="1.1.0"
 )
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 # ─────────────────────────────────────────────
 # 3. REQUEST & RESPONSE SCHEMAS
@@ -62,17 +138,46 @@ class PredictionResponse(BaseModel):
     default_probability: float
     risk_category: str
     approve_loan: bool
-    model_version: str = "GradientBoosting_v1@champion"
+    model_version: str = MODEL_LABEL
+
+class Driver(BaseModel):
+    feature: str = Field(description="API field name")
+    value: float = Field(description="The applicant's value")
+    typical_value: float = Field(description="Training-set median for this feature")
+    impact: float = Field(description="Default probability minus the probability with this "
+                                      "feature set to its typical value (positive = raises risk)")
+
+class ExplanationResponse(PredictionResponse):
+    typical_applicant_probability: float
+    drivers: list[Driver]
 
 # ─────────────────────────────────────────────
-# 4. ENDPOINTS
+# 4. SCORING HELPERS
 # ─────────────────────────────────────────────
-@app.get("/")
-def root():
-    return {
-        "message": "Loan Default Prediction API is running",
-        "docs": "Visit /docs for interactive API documentation"
-    }
+def to_row(applicant: ApplicantData) -> dict:
+    """Applicant -> {training column name: value}, in the model's column order."""
+    data = applicant.model_dump()
+    return {col: data[COLUMN_TO_FIELD[col]] for col in FEATURE_COLUMNS}
+
+def classify(proba: float) -> PredictionResponse:
+    if proba < LOW_RISK_MAX:
+        risk = "LOW"
+    elif proba < APPROVE_MAX:
+        risk = "MEDIUM"
+    else:
+        risk = "HIGH"
+    return PredictionResponse(
+        default_probability=round(float(proba), 4),
+        risk_category=risk,
+        approve_loan=proba < APPROVE_MAX
+    )
+
+# ─────────────────────────────────────────────
+# 5. ENDPOINTS
+# ─────────────────────────────────────────────
+@app.get("/", include_in_schema=False)
+def ui():
+    return FileResponse(STATIC_DIR / "index.html")
 
 @app.get("/health")
 def health():
@@ -81,41 +186,72 @@ def health():
 @app.post("/predict", response_model=PredictionResponse)
 def predict(applicant: ApplicantData):
     try:
-        # Map field names back to original dataset column names
-        input_data = {
-            'RevolvingUtilizationOfUnsecuredLines': applicant.RevolvingUtilizationOfUnsecuredLines,
-            'age':                                  applicant.age,
-            'NumberOfTime30-59DaysPastDueNotWorse': applicant.NumberOfTime30_59DaysPastDueNotWorse,
-            'DebtRatio':                            applicant.DebtRatio,
-            'MonthlyIncome':                        applicant.MonthlyIncome,
-            'NumberOfOpenCreditLinesAndLoans':       applicant.NumberOfOpenCreditLinesAndLoans,
-            'NumberOfTimes90DaysLate':              applicant.NumberOfTimes90DaysLate,
-            'NumberRealEstateLoansOrLines':          applicant.NumberRealEstateLoansOrLines,
-            'NumberOfTime60-89DaysPastDueNotWorse': applicant.NumberOfTime60_89DaysPastDueNotWorse,
-            'NumberOfDependents':                   applicant.NumberOfDependents
-        }
-
-        df = pd.DataFrame([input_data])
-        proba = model.predict_proba(df)[0][1]
-
-        if proba < 0.15:
-            risk = "LOW"
-        elif proba < 0.40:
-            risk = "MEDIUM"
-        else:
-            risk = "HIGH"
-
-        return PredictionResponse(
-            default_probability=round(float(proba), 4),
-            risk_category=risk,
-            approve_loan=proba < 0.40
-        )
-
+        proba = model.predict_proba(pd.DataFrame([to_row(applicant)]))[0][1]
+        return classify(proba)
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
+@app.post("/explain", response_model=ExplanationResponse)
+def explain(applicant: ApplicantData):
+    """
+    Prediction plus the factors behind it. Each driver's impact is how much the
+    default probability changes when that one feature is swapped for the typical
+    (median) applicant's value, with everything else held fixed.
+    """
+    try:
+        row = to_row(applicant)
+        rows = [row]
+        for col in FEATURE_COLUMNS:
+            rows.append({**row, col: TYPICAL_VALUES[col]})
+        rows.append(dict(TYPICAL_VALUES))
+
+        probas = model.predict_proba(pd.DataFrame(rows, columns=FEATURE_COLUMNS))[:, 1]
+        proba, swapped, typical = probas[0], probas[1:-1], probas[-1]
+
+        drivers = [
+            Driver(
+                feature=COLUMN_TO_FIELD[col],
+                value=float(row[col]),
+                typical_value=float(TYPICAL_VALUES[col]),
+                impact=round(float(proba - p), 4),
+            )
+            for col, p in zip(FEATURE_COLUMNS, swapped)
+        ]
+        drivers.sort(key=lambda d: abs(d.impact), reverse=True)
+
+        return ExplanationResponse(
+            **classify(proba).model_dump(),
+            typical_applicant_probability=round(float(typical), 4),
+            drivers=drivers,
+        )
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/model-info")
+def model_info():
+    return {
+        "model": {
+            "name":    MODEL_NAME,
+            "alias":   MODEL_ALIAS,
+            "label":   MODEL_LABEL,
+            "version": MODEL_METADATA["version"],
+            "run_id":  MODEL_METADATA["run_id"],
+        },
+        "thresholds": {"low_risk_max": LOW_RISK_MAX, "approve_max": APPROVE_MAX},
+        "portfolio_default_rate": PORTFOLIO_DEFAULT_RATE,
+        "features": [
+            {
+                "feature":       COLUMN_TO_FIELD[col],
+                "typical_value": float(TYPICAL_VALUES[col]),
+                "importance":    round(float(FEATURE_IMPORTANCE[col]), 4),
+            }
+            for col in FEATURE_COLUMNS
+        ],
+        "experiments": MODEL_METADATA["experiments"],
+    }
+
 # ─────────────────────────────────────────────
-# 5. RUN SERVER
+# 6. RUN SERVER
 # ─────────────────────────────────────────────
 if __name__ == "__main__":
     uvicorn.run("api:app", host="0.0.0.0", port=8000, reload=True)
