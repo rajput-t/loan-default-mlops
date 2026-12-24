@@ -1,5 +1,7 @@
 # 🏦 Loan Default Prediction — End-to-End MLOps Pipeline
 
+[![tests](https://github.com/rajput-t/loan-default-mlops/actions/workflows/tests.yml/badge.svg)](https://github.com/rajput-t/loan-default-mlops/actions/workflows/tests.yml)
+
 > Predicts probability of loan default using a GradientBoosting classifier,
 > with full experiment tracking via MLflow and a live REST API via FastAPI.
 
