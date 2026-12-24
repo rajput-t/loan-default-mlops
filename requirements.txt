@@ -21,3 +21,7 @@ pydantic==2.13.3
 # Visualization (for EDA notebook)
 matplotlib==3.10.8
 seaborn==0.13.2
+
+# Tests (httpx is used by FastAPI's test client)
+pytest
+httpx

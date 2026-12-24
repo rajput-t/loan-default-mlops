@@ -1,13 +1,9 @@
 import pandas as pd
-import numpy as np
 import mlflow
 import mlflow.sklearn
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
-from sklearn.preprocessing import StandardScaler
-from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer
 from sklearn.metrics import (
     roc_auc_score, classification_report,
     average_precision_score, f1_score
@@ -19,8 +15,9 @@ import warnings
 warnings.filterwarnings('ignore')
 
 from config import (
-    DATA_PATH, MLRUNS_URI, EXPERIMENT_NAME, REGISTERED_MODEL, CHAMPION_ALIAS
+    DATA_PATH, MLRUNS_URI, EXPERIMENT_NAME, REGISTERED_MODEL, CHAMPION_ALIAS, CHAMPION_URI
 )
+from preprocessing import SKOPS_TRUSTED_TYPES, make_pipeline
 
 # ─────────────────────────────────────────────
 # 1. LOAD & CLEAN
@@ -36,16 +33,6 @@ df = pd.read_csv(DATA_PATH)
 df = df.drop(columns=['Unnamed: 0'])
 df = df.rename(columns={'SeriousDlqin2yrs': 'default'})
 
-# Clip outliers at 99th percentile
-clip_cols = [
-    'RevolvingUtilizationOfUnsecuredLines',
-    'DebtRatio',
-    'MonthlyIncome',
-    'NumberOfTimes90DaysLate'
-]
-for col in clip_cols:
-    df[col] = df[col].clip(upper=df[col].quantile(0.99))
-
 # ─────────────────────────────────────────────
 # 2. FEATURES & TARGET
 # ─────────────────────────────────────────────
@@ -57,17 +44,7 @@ X_train, X_test, y_train, y_test = train_test_split(
 )
 
 # ─────────────────────────────────────────────
-# 3. PIPELINE (Impute → Scale → Model)
-# ─────────────────────────────────────────────
-def make_pipeline(model):
-    return Pipeline([
-        ('imputer', SimpleImputer(strategy='median')),
-        ('scaler', StandardScaler()),
-        ('model', model)
-    ])
-
-# ─────────────────────────────────────────────
-# 4. MODELS TO EXPERIMENT WITH
+# 3. MODELS TO EXPERIMENT WITH
 # ─────────────────────────────────────────────
 experiments = [
     {
@@ -115,7 +92,7 @@ experiments = [
 ]
 
 # ─────────────────────────────────────────────
-# 5. MLFLOW EXPERIMENT LOOP
+# 4. MLFLOW EXPERIMENT LOOP
 # ─────────────────────────────────────────────
 mlflow.set_tracking_uri(MLRUNS_URI)
 mlflow.set_registry_uri(MLRUNS_URI)
@@ -160,7 +137,7 @@ for exp in experiments:
             name="model",
             registered_model_name=REGISTERED_MODEL,
             serialization_format="skops",
-            skops_trusted_types=["numpy.dtype"]
+            skops_trusted_types=SKOPS_TRUSTED_TYPES
         )
         version = model_info.registered_model_version
         client.set_model_version_tag(REGISTERED_MODEL, version, "run_name", exp["name"])
@@ -174,14 +151,17 @@ for exp in experiments:
         print(f"  F1        : {f1:.4f}")
 
 # ─────────────────────────────────────────────
-# 6. PROMOTE THE CHAMPION
+# 5. PROMOTE THE CHAMPION
 # ─────────────────────────────────────────────
-# Same data + random_state means every training run is scored on the same
-# test split, so PR-AUC is comparable with the current champion's.
+# The current champion is scored again here instead of trusting its logged metric,
+# so both models are compared on exactly the same raw test rows.
 best = max(results, key=lambda r: r["pr_auc"])
 try:
     current = client.get_model_version_by_alias(REGISTERED_MODEL, CHAMPION_ALIAS)
-    current_pr_auc = client.get_run(current.run_id).data.metrics.get("pr_auc", float("-inf"))
+    champion = mlflow.sklearn.load_model(CHAMPION_URI)
+    current_pr_auc = round(
+        average_precision_score(y_test, champion.predict_proba(X_test)[:, 1]), 4
+    )
 except MlflowException:  # no champion yet
     current, current_pr_auc = None, float("-inf")
 
