@@ -9,13 +9,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 import uvicorn
 
+from config import (
+    MLRUNS_URI, EXPERIMENT_NAME, REGISTERED_MODEL, CHAMPION_ALIAS, CHAMPION_URI
+)
+
 # ─────────────────────────────────────────────
 # 0. CONFIG
 # ─────────────────────────────────────────────
-MODEL_NAME  = "GradientBoosting_v1"
-MODEL_ALIAS = "champion"
-MODEL_LABEL = f"{MODEL_NAME}@{MODEL_ALIAS}"
-EXPERIMENT_NAME = "loan_default_prediction"
+MODEL_LABEL = f"{REGISTERED_MODEL}@{CHAMPION_ALIAS}"
 
 # Risk policy: LOW below 15%, MEDIUM below 40%, HIGH (and declined) at 40%+
 LOW_RISK_MAX = 0.15
@@ -44,11 +45,11 @@ COLUMN_TO_FIELD = {col: field for field, col in FIELD_TO_COLUMN.items()}
 # ─────────────────────────────────────────────
 # 1. LOAD MODEL AT STARTUP
 # ─────────────────────────────────────────────
-mlflow.set_tracking_uri("../mlruns")
-mlflow.set_registry_uri("../mlruns")
+mlflow.set_tracking_uri(MLRUNS_URI)
+mlflow.set_registry_uri(MLRUNS_URI)
 
 print("Loading model from MLflow registry...")
-model = mlflow.sklearn.load_model(f"models:/{MODEL_LABEL}")
+model = mlflow.sklearn.load_model(CHAMPION_URI)
 print("Model loaded successfully")
 
 FEATURE_COLUMNS = list(model.feature_names_in_)
@@ -60,26 +61,31 @@ FEATURE_IMPORTANCE = dict(zip(FEATURE_COLUMNS, model.named_steps["model"].featur
 
 def load_model_metadata() -> dict:
     """Champion version and experiment metrics from MLflow, for the model page."""
-    meta = {"version": None, "run_id": None, "experiments": []}
+    meta = {"version": None, "run_id": None, "run_name": None, "experiments": []}
     try:
         client = mlflow.MlflowClient()
-        champion = client.get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
-        meta["version"], meta["run_id"] = champion.version, champion.run_id
+        champion = client.get_model_version_by_alias(REGISTERED_MODEL, CHAMPION_ALIAS)
+        run_name = client.get_run(champion.run_id).info.run_name
+        meta.update(version=champion.version, run_id=champion.run_id, run_name=run_name)
 
         runs = mlflow.search_runs(
             experiment_names=[EXPERIMENT_NAME], order_by=["start_time DESC"]
         )
-        # train.py may have been run several times: keep the latest run of each model
-        latest = runs.drop_duplicates(subset="tags.mlflow.runName", keep="first")
+        # train.py may have been run several times: show the champion's own run,
+        # plus the latest run of every other model
+        champion_run = runs[runs["run_id"] == champion.run_id]
+        others = runs[runs["tags.mlflow.runName"] != run_name].drop_duplicates(
+            subset="tags.mlflow.runName", keep="first"
+        )
         metric = lambda run, key: None if pd.isna(run.get(key)) else float(run[key])
-        for _, run in latest.iterrows():
+        for _, run in pd.concat([champion_run, others]).iterrows():
             meta["experiments"].append({
                 "name":        run["tags.mlflow.runName"],
                 "test_auc":    metric(run, "metrics.test_auc"),
                 "pr_auc":      metric(run, "metrics.pr_auc"),
                 "cv_auc":      metric(run, "metrics.cv_auc_mean"),
                 "f1_weighted": metric(run, "metrics.f1_weighted"),
-                "is_champion": run["tags.mlflow.runName"] == MODEL_NAME,
+                "is_champion": run["run_id"] == champion.run_id,
             })
         meta["experiments"].sort(key=lambda e: e["pr_auc"] or 0, reverse=True)
     except Exception as e:  # the model page degrades; scoring still works
@@ -231,11 +237,12 @@ def explain(applicant: ApplicantData):
 def model_info():
     return {
         "model": {
-            "name":    MODEL_NAME,
-            "alias":   MODEL_ALIAS,
-            "label":   MODEL_LABEL,
-            "version": MODEL_METADATA["version"],
-            "run_id":  MODEL_METADATA["run_id"],
+            "name":     REGISTERED_MODEL,
+            "alias":    CHAMPION_ALIAS,
+            "label":    MODEL_LABEL,
+            "version":  MODEL_METADATA["version"],
+            "run_id":   MODEL_METADATA["run_id"],
+            "run_name": MODEL_METADATA["run_name"],
         },
         "thresholds": {"low_risk_max": LOW_RISK_MAX, "approve_max": APPROVE_MAX},
         "portfolio_default_rate": PORTFOLIO_DEFAULT_RATE,

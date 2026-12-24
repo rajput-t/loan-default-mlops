@@ -532,8 +532,8 @@ function renderModelInfo(info) {
   $("model-status").dataset.state = "ok";
   $("model-status-text").replaceChildren("Model online · ", h("code", { text: m.label }));
   $("model-subtitle").textContent = [
-    m.name,
-    m.version ? `version ${m.version}` : null,
+    m.run_name,
+    m.version ? `${m.name} v${m.version}` : m.name,
     `alias @${m.alias}`,
     m.run_id ? `MLflow run ${m.run_id.slice(0, 8)}` : null,
   ].filter(Boolean).join(" · ");

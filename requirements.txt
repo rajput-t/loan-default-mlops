@@ -1,19 +1,23 @@
+# Tested with Python 3.14.
+# Versions are pinned: the model is saved in skops format and must be loaded
+# with the same scikit-learn version it was trained with.
+
 # Core ML
-scikit-learn
-pandas
-numpy
-skops
+scikit-learn==1.8.0
+pandas==2.3.3
+numpy==2.4.4
+skops==0.14.0
 
 # Experiment tracking & model registry
-mlflow
+mlflow==3.11.1
 
 # API serving
-fastapi
-uvicorn
+fastapi==0.136.0
+uvicorn==0.45.0
 
 # Data validation
-pydantic
+pydantic==2.13.3
 
 # Visualization (for EDA notebook)
-matplotlib
-seaborn
+matplotlib==3.10.8
+seaborn==0.13.2

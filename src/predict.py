@@ -4,16 +4,17 @@ import numpy as np
 import warnings
 warnings.filterwarnings("ignore", category=FutureWarning, module="mlflow")
 
+from config import MLRUNS_URI, CHAMPION_URI
+
 # ─────────────────────────────────────────────
 # 1. LOAD MODEL FROM REGISTRY
 # ─────────────────────────────────────────────
 # Point to same mlruns folder as train.py
-mlflow.set_tracking_uri("../mlruns")
+mlflow.set_tracking_uri(MLRUNS_URI)
+mlflow.set_registry_uri(MLRUNS_URI)
 
-# Load by name + stage — no file paths needed
-model = mlflow.sklearn.load_model(
-    model_uri="models:/GradientBoosting_v1@champion"
-)
+# Load by name + alias — no file paths needed
+model = mlflow.sklearn.load_model(model_uri=CHAMPION_URI)
 
 print(" Model loaded from MLflow Registry")
 print(f"   Model type: {type(model.named_steps['model']).__name__}")

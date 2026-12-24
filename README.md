@@ -23,11 +23,12 @@
 loan-default-mlops/
 │
 ├── data/
-│   └── loan_data.csv
+│   └── loan_data.csv   ← Kaggle download (not in git, see Setup)
 ├── notebooks/
 │   └── 01_eda.ipynb
 ├── src/
-│   ├── train.py        ← MLflow experiment tracking
+│   ├── config.py       ← Shared paths & model registry names
+│   ├── train.py        ← MLflow experiment tracking + champion promotion
 │   ├── predict.py      ← Load model from registry
 │   ├── api.py          ← FastAPI inference server + web UI
 │   └── static/         ← Web UI (HTML/CSS/JS, no build step)
@@ -63,10 +64,13 @@ All runs are logged with:
 - **Metrics** → AUC, PR-AUC, CV AUC, F1
 - **Artifacts** → full sklearn Pipeline (imputer + scaler + model)
 
-Model promoted to production using MLflow's alias system:
+Every candidate is registered as a new version of one model, `loan_default_classifier`.
+At the end of training, `train.py` points the `@champion` alias at the version with the
+best test PR-AUC, but only if it beats the current champion. Otherwise the champion stays.
+
 ```python
-# Load champion model — no hardcoded file paths
-model = mlflow.sklearn.load_model("models:/GradientBoosting_v1@champion")
+# Load champion model — no hardcoded file paths or version numbers
+model = mlflow.sklearn.load_model("models:/loan_default_classifier@champion")
 ```
 
 > ![MLflow Experiments](screenshots/mlflow_comparison.png)
@@ -93,8 +97,7 @@ More views (dark mode, mobile, model page) are in [`screenshots/showcase/`](scre
 
 ### Run the server
 ```bash
-cd src
-python api.py
+python src/api.py
 # Web UI at http://localhost:8000
 # Interactive docs at http://localhost:8000/docs
 ```
@@ -132,7 +135,7 @@ Content-Type: application/json
   "default_probability": 0.824,
   "risk_category": "HIGH",
   "approve_loan": false,
-  "model_version": "GradientBoosting_v1@champion"
+  "model_version": "loan_default_classifier@champion"
 }
 ```
 
@@ -142,26 +145,33 @@ Content-Type: application/json
 
 ## 🛠️ Setup & Installation
 
+Tested with Python 3.14. Run every command from the repo root.
+
 ```bash
-# Clone the repo
+# 1. Clone and install (versions are pinned so the saved model loads correctly)
 git clone https://github.com/rajput-t/loan-default-mlops
 cd loan-default-mlops
-
-# Install dependencies
 pip install -r requirements.txt
 
-# Train models & log to MLflow
-cd src
-python train.py
+# 2. Get the data (not in git). Needs a Kaggle API token and the competition
+#    rules accepted at https://www.kaggle.com/c/GiveMeSomeCredit
+pip install kaggle
+kaggle competitions download -c GiveMeSomeCredit -p data
+python -m zipfile -e data/GiveMeSomeCredit.zip data
+mv data/cs-training.csv data/loan_data.csv      # Windows: ren data\cs-training.csv loan_data.csv
 
-# View experiment results
-cd ..
-python -m mlflow ui --backend-store-uri mlruns
+# 3. Train all models, log them to MLflow, promote the best to @champion
+python src/train.py
 
-# Run the API
-cd src
-python api.py
+# 4. Run the web UI + API at http://localhost:8000
+python src/api.py
+
+# Optional: browse the experiments at http://localhost:5000
+python -m mlflow ui --backend-store-uri ./mlruns
 ```
+
+No Kaggle token? Download `cs-training.csv` from the competition's Data tab in your
+browser and save it as `data/loan_data.csv`.
 
 ---
 
@@ -194,7 +204,7 @@ python api.py
 With only 7% positive class, AUC can look deceptively good even with a poor model. PR-AUC focuses specifically on the minority class performance — which is what actually matters in a loan default context.
 
 **Why alias-based model promotion?**
-MLflow deprecated stage-based promotion (Staging/Production) in 2026. This project uses the current best practice — alias-based promotion (`@champion`) — following MLflow 2.x standards.
+MLflow deprecated stage-based promotion (Staging/Production) in 2026. This project uses the current best practice — alias-based promotion (`@champion`) — following MLflow 2.x standards. Promotion is automated and guarded: a retrain only moves `@champion` when the new best model scores a higher PR-AUC on the same test split, so a worse model can never silently replace a better one.
 
 **Why a sklearn Pipeline?**
 Wrapping imputer + scaler + model in a single Pipeline ensures the preprocessing is always applied consistently at inference — eliminating a common source of training-serving skew.

@@ -12,13 +12,27 @@ from sklearn.metrics import (
     roc_auc_score, classification_report,
     average_precision_score, f1_score
 )
+from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
+import sys
 import warnings
 warnings.filterwarnings('ignore')
+
+from config import (
+    DATA_PATH, MLRUNS_URI, EXPERIMENT_NAME, REGISTERED_MODEL, CHAMPION_ALIAS
+)
 
 # ─────────────────────────────────────────────
 # 1. LOAD & CLEAN
 # ─────────────────────────────────────────────
-df = pd.read_csv('../data/loan_data.csv')
+if not DATA_PATH.exists():
+    sys.exit(
+        f"Training data not found at {DATA_PATH}\n"
+        "Download cs-training.csv from the Kaggle 'Give Me Some Credit' competition\n"
+        "(https://www.kaggle.com/c/GiveMeSomeCredit/data) and save it as data/loan_data.csv.\n"
+        "See 'Setup & Installation' in the README for the exact commands."
+    )
+df = pd.read_csv(DATA_PATH)
 df = df.drop(columns=['Unnamed: 0'])
 df = df.rename(columns={'SeriousDlqin2yrs': 'default'})
 
@@ -103,8 +117,11 @@ experiments = [
 # ─────────────────────────────────────────────
 # 5. MLFLOW EXPERIMENT LOOP
 # ─────────────────────────────────────────────
-mlflow.set_tracking_uri("../mlruns")
-mlflow.set_experiment("loan_default_prediction")
+mlflow.set_tracking_uri(MLRUNS_URI)
+mlflow.set_registry_uri(MLRUNS_URI)
+mlflow.set_experiment(EXPERIMENT_NAME)
+client = MlflowClient()
+results = []
 
 for exp in experiments:
     with mlflow.start_run(run_name=exp["name"]):
@@ -137,14 +154,17 @@ for exp in experiments:
             "cv_auc_mean": round(cv_auc, 4)
         })
 
-        # Log the entire pipeline as a model
-        mlflow.sklearn.log_model(
+        # Log the entire pipeline as a new version of the one registered model
+        model_info = mlflow.sklearn.log_model(
             pipeline,
             name="model",
-            registered_model_name=exp["name"],
+            registered_model_name=REGISTERED_MODEL,
             serialization_format="skops",
             skops_trusted_types=["numpy.dtype"]
         )
+        version = model_info.registered_model_version
+        client.set_model_version_tag(REGISTERED_MODEL, version, "run_name", exp["name"])
+        results.append({"name": exp["name"], "version": version, "pr_auc": round(pr_auc, 4)})
 
         print(f"\n{'='*50}")
         print(f"Run: {exp['name']}")
@@ -153,4 +173,27 @@ for exp in experiments:
         print(f"  CV AUC    : {cv_auc:.4f}")
         print(f"  F1        : {f1:.4f}")
 
-print("\n All runs logged. Launch UI with: mlflow ui")
+# ─────────────────────────────────────────────
+# 6. PROMOTE THE CHAMPION
+# ─────────────────────────────────────────────
+# Same data + random_state means every training run is scored on the same
+# test split, so PR-AUC is comparable with the current champion's.
+best = max(results, key=lambda r: r["pr_auc"])
+try:
+    current = client.get_model_version_by_alias(REGISTERED_MODEL, CHAMPION_ALIAS)
+    current_pr_auc = client.get_run(current.run_id).data.metrics.get("pr_auc", float("-inf"))
+except MlflowException:  # no champion yet
+    current, current_pr_auc = None, float("-inf")
+
+print(f"\n{'='*50}")
+if best["pr_auc"] > current_pr_auc:
+    client.set_registered_model_alias(REGISTERED_MODEL, CHAMPION_ALIAS, best["version"])
+    previous = f" (was v{current.version}, PR-AUC {current_pr_auc:.4f})" if current else ""
+    print(f"Promoted {best['name']} -> {REGISTERED_MODEL} v{best['version']} "
+          f"@{CHAMPION_ALIAS}, PR-AUC {best['pr_auc']:.4f}{previous}")
+else:
+    print(f"Kept {REGISTERED_MODEL} v{current.version} @{CHAMPION_ALIAS} (PR-AUC {current_pr_auc:.4f}); "
+          f"best new run {best['name']} v{best['version']} scored {best['pr_auc']:.4f}")
+
+print("\nAll runs logged. Launch the MLflow UI from the repo root with:\n"
+      "  mlflow ui --backend-store-uri ./mlruns")
